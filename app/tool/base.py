@@ -1,6 +1,6 @@
 import json
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -83,17 +83,26 @@ class BaseTool(ABC, BaseModel):
     - Schema registration
     - Standardized result handling
     - Abstract execution interface
+    - Metadata for domain-aware tool selection
 
     Attributes:
         name (str): Tool name
         description (str): Tool description
         parameters (dict): Tool parameters schema
+        domains (List[str]): Domains this tool serves
+        complexity_level (int): Tool complexity (1-5)
+        success_metrics (List[str]): Metrics for tool success
+        required_permissions (List[str]): Required permissions/capabilities
         _schemas (Dict[str, List[ToolSchema]]): Registered method schemas
     """
 
     name: str
     description: str
     parameters: Optional[dict] = None
+    domains: List[str] = Field(default_factory=list)
+    complexity_level: int = Field(default=3, ge=1, le=5)
+    success_metrics: List[str] = Field(default_factory=list)
+    required_permissions: List[str] = Field(default_factory=list)
     # _schemas: Dict[str, List[ToolSchema]] = {}
 
     class Config:
