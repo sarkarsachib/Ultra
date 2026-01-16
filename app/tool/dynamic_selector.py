@@ -500,7 +500,7 @@ class DynamicSelector:
             "description": metadata.get("description", ""),
         }
 
-        def get_all_tool_names(self) -> List[str]:
+    def get_all_tool_names(self) -> List[str]:
         """Get all available tool names.
 
         Returns:
