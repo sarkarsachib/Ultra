@@ -19,6 +19,7 @@ from app.domain import (
 from app.domain.registry import Domain
 from app.reasoning import Executor, Planner, Reasoner, Synthesizer
 from app.reasoning.planner import ExecutionPlan
+from app.reasoning.schema import Plan
 from app.reasoning.reasoner import ReasoningContext, ReasoningResult
 from app.schema import AgentState, Message
 from app.tool import ToolCollection
@@ -71,6 +72,8 @@ class UltraAgent(BaseAgent):
     primary_domain: Optional[Domain] = None
     secondary_domains: List[Domain] = Field(default_factory=list)
     current_plan: Optional[ExecutionPlan] = None
+    enhanced_plan: Optional[Plan] = None
+    execution_strategy: str = "balanced"
 
     verbose: bool = False
     max_steps: int = 20
@@ -147,7 +150,7 @@ Always:
         results: List[str] = []
 
         async with self.state_context(AgentState.RUNNING):
-            self._initialize_run()
+            await self._initialize_run()
 
             while self.current_step < self.max_steps and self.state != AgentState.FINISHED:
                 self.current_step += 1
@@ -176,7 +179,7 @@ Always:
         return "\n".join(results)
 
     def _initialize_run(self) -> None:
-        """Initialize execution run with domain detection."""
+        """Initialize execution run with domain detection and simple setup."""
         if not self.memory.messages:
             return
 
@@ -185,35 +188,96 @@ Always:
             None,
         )
 
-        if last_user_msg:
-            task = last_user_msg.content
+        if not last_user_msg:
+            return
 
-            if self.verbose:
-                self.update_memory(
-                    "system", f"Analyzing task for domain detection: {task[:100]}..."
-                )
+        task = last_user_msg.content
 
-            import asyncio
-
-            loop = asyncio.get_event_loop()
-            detected = loop.run_until_complete(
-                self.domain_detector.detect(
-                    task,
-                    available_tools=self.tool_selector.get_all_tool_names(),
-                )
+        if self.verbose:
+            self.update_memory(
+                "system", f"Analyzing task for domain detection: {task[:100]}..."
             )
 
-            if detected:
-                self.primary_domain = detected[0][0] if len(detected) > 0 else None
-                self.secondary_domains = [d for d, _ in detected[1:5]]
+        import asyncio
+        loop = asyncio.get_event_loop()
+        detected = loop.run_until_complete(
+            self.domain_detector.detect(
+                task,
+                available_tools=self.tool_selector.get_all_tool_names(),
+            )
+        )
 
-                if self.verbose:
-                    domains_str = ", ".join(
-                        [f"{d[0].name} ({d[1]:.2f})" for d in detected[:3]]
-                    )
-                    self.update_memory(
-                        "system", f"Detected domains: {domains_str}"
-                    )
+        if detected:
+            self.primary_domain = detected[0][0] if len(detected) > 0 else None
+            self.secondary_domains = [d for d, _ in detected[1:5]]
+
+            if self.verbose:
+                domains_str = ", ".join(
+                    [f"{d[0].name} ({d[1]:.2f})" for d in detected[:3]]
+                )
+                self.update_memory(
+                    "system", f"Detected domains: {domains_str}"
+                )
+
+    async def _create_enhanced_plan(self) -> None:
+        """Create enhanced plan for task execution."""
+        if not self.memory.messages:
+            return
+
+        last_user_msg = next(
+            (msg for msg in reversed(self.memory.messages) if msg.role == "user"),
+            None,
+        )
+
+        if not last_user_msg:
+            return
+
+        task = last_user_msg.content
+
+        if self.verbose:
+            self.update_memory(
+                "system", f"Generating enhanced plan for task: {task[:100]}..."
+            )
+
+        try:
+            # Generate enhanced plan with all new capabilities
+            self.enhanced_plan = await self.planner.plan_task(
+                task=task,
+                primary_domain=self.primary_domain,
+                available_tools=self.tool_selector.get_all_tool_names()
+            )
+
+            # Apply the enhanced planning results
+            self.max_steps = self.enhanced_plan.recommended_steps
+            self.execution_strategy = self.enhanced_plan.execution_strategy.value
+
+            # Inject knowledge context into system memory
+            if self.enhanced_plan.knowledge_context:
+                self.update_memory("system", self.enhanced_plan.knowledge_context)
+
+            # Log plan details
+            if self.verbose:
+                self.update_memory("system", f"\n{self.enhanced_plan.summary()}")
+
+                # Warn about risks
+                if self.enhanced_plan.risks.overall_risk_score > 0.5:
+                    risk_warning = f"⚠️ Risk Assessment:\n{self.enhanced_plan.risks.summary()}"
+                    self.update_memory("system", risk_warning)
+
+                # Set execution strategy
+                strategy_msg = f"Execution Strategy: {self.execution_strategy.upper()}"
+                self.update_memory("system", strategy_msg)
+
+        except Exception as e:
+            logger.warning(f"Enhanced planning failed: {e}, falling back to simple planning")
+            
+            # Fallback to legacy planning
+            self.current_plan = await self.planner.create_plan(
+                task, self.primary_domain
+            )
+
+            if self.verbose:
+                self.update_memory("system", f"\n{self.current_plan.get_summary()}")
 
     async def step(self) -> str:
         """Execute a single reasoning step."""
@@ -231,20 +295,26 @@ Always:
 
         reasoning_result = await self.reasoner.reason(reasoning_context, self.primary_domain)
 
-        if reasoning_result.requires_planning and not self.current_plan:
-            if self.verbose:
-                self.update_memory(
-                    "system", "Complex task detected, creating execution plan..."
-                )
-
-            self.current_plan = await self.planner.create_plan(
-                current_task, self.primary_domain
+        # Use enhanced plan if available
+        if self.enhanced_plan and not self.current_plan:
+            # Create legacy plan from enhanced plan for backward compatibility
+            self.current_plan = ExecutionPlan(
+                task=self.enhanced_plan.original_task,
+                steps=[
+                    PlanStep(
+                        step_id=f"step_{i+1}",
+                        description=step.description,
+                        action=step.action,
+                        parameters=step.parameters,
+                        dependencies=step.dependencies,
+                        domain=self.primary_domain,
+                        estimated_difficulty=step.estimated_difficulty,
+                    )
+                    for i, step in enumerate(self.enhanced_plan.subtasks)
+                ],
+                primary_domain=self.primary_domain,
+                reasoning=self.enhanced_plan.complexity.reasoning_type,
             )
-
-            if self.verbose:
-                self.update_memory("system", f"\n{self.current_plan.get_summary()}")
-
-            return f"Created plan with {self.current_plan.estimated_steps} steps"
 
         selected_tool = await self.tool_selector.select(
             current_task, self.primary_domain

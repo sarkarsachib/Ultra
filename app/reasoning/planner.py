@@ -7,6 +7,19 @@ from app.domain.registry import Domain
 from app.logger import logger
 from app.llm import LLM
 from app.schema import Message
+from app.reasoning.schema import (
+    Plan,
+    ExecutionStrategy,
+    ComplexityAnalysis,
+    RiskAssessment,
+    TaskNode,
+    SubtaskDecomposition,
+)
+from app.reasoning.dependency_analyzer import DependencyAnalyzer
+from app.reasoning.complexity_analyzer import ComplexityAnalyzer
+from app.reasoning.step_budgeter import StepBudgeter
+from app.reasoning.risk_assessor import RiskAssessor
+from app.reasoning.context_injector import ContextInjector
 
 import json
 
@@ -178,11 +191,182 @@ class Planner:
     Attributes:
         llm: LLM instance for planning
         verbose: Whether to log detailed planning process
+        dependency_analyzer: Analyzes task dependencies
+        complexity_analyzer: Analyzes task complexity
+        step_budgeter: Calculates adaptive step budgets
+        risk_assessor: Assesses execution risks
+        context_injector: Injects domain knowledge context
     """
 
     def __init__(self, llm: LLM, verbose: bool = False):
         self.llm = llm
         self.verbose = verbose
+        self.dependency_analyzer = DependencyAnalyzer()
+        self.complexity_analyzer = ComplexityAnalyzer()
+        self.step_budgeter = StepBudgeter()
+        self.risk_assessor = RiskAssessor()
+        self.context_injector = ContextInjector()
+
+    async def plan_task(
+        self,
+        task: str,
+        primary_domain: Optional[Domain] = None,
+        available_tools: Optional[List[str]] = None,
+        context: Optional[str] = None
+    ) -> Plan:
+        """Generate comprehensive plan with all enhancements.
+        
+        This is the main entry point for the enhanced planning system.
+        It orchestrates all planning components to create a complete Plan.
+        
+        Args:
+            task: The original task description
+            primary_domain: Optional primary domain for the task
+            available_tools: List of available tool names
+            context: Optional additional context
+            
+        Returns:
+            Complete Plan with all analysis components
+        """
+        logger.info(f"Generating enhanced plan for: {task[:100]}...")
+        
+        if self.verbose:
+            logger.info("Enhanced planning initiated")
+            
+        # 1. Detect domains (if not provided)
+        domains = []
+        if primary_domain:
+            domains.append(primary_domain)
+            
+        # Domain detection would go here - for now use provided domain
+        # In future integration, this would use DomainDetector
+        
+        # 2. Create basic execution plan via existing method
+        execution_plan = await self.create_plan(task, primary_domain, context)
+        
+        # 3. Convert PlanSteps to TaskNodes for dependency analysis
+        task_nodes = []
+        for i, step in enumerate(execution_plan.steps):
+            node = TaskNode(
+                id=step.step_id,
+                description=step.description,
+                domain=step.domain.name if step.domain else "General",
+                dependencies=step.dependencies.copy(),
+                estimated_steps=max(1, step.estimated_difficulty),
+                priority=1,
+                parallelizable=self._is_parallelizable(step)
+            )
+            task_nodes.append(node)
+            
+        # 4. Build dependency graph
+        decomposition = SubtaskDecomposition(
+            subtasks=execution_plan.steps,
+            reasoning=execution_plan.reasoning,
+            confidence=0.7  # Default confidence
+        )
+        dag = self.dependency_analyzer.infer_dependencies(task_nodes)
+        
+        # 5. Analyze complexity
+        complexity = self.complexity_analyzer.analyze(
+            task=task,
+            subtasks=decomposition,
+            domains=domains,
+            dag_override=dag
+        )
+        
+        # 6. Assess risks
+        risks = self.risk_assessor.assess(
+            task=task,
+            domains=domains,
+            complexity=complexity,
+            dag_override=dag,
+            available_tools=available_tools or []
+        )
+        
+        # 7. Calculate step budget
+        steps = self.step_budgeter.calculate_budget(
+            complexity_score=complexity.score,
+            domain_count=len(domains),
+            subtask_count=decomposition.task_count,
+            has_research=complexity.requires_research,
+            has_iteration=complexity.requires_iteration,
+            risk_score=risks.overall_risk_score,
+            has_uncertainty=complexity.score > 7
+        )
+        
+        # 8. Inject context
+        knowledge_context = await self.context_injector.inject(
+            task=task,
+            domains=domains,
+            decomposition=decomposition,
+            risks=risks.factors
+        )
+        
+        # 9. Select execution strategy
+        execution_strategy = self._select_execution_strategy(complexity, risks)
+        
+        # 10. Create final enhanced plan
+        enhanced_plan = Plan(
+            original_task=task,
+            domains=domains,
+            subtasks=execution_plan.steps,
+            dependencies=dag,
+            complexity=complexity,
+            risks=risks,
+            recommended_steps=steps,
+            knowledge_context=knowledge_context,
+            execution_strategy=execution_strategy,
+            confidence=complexity.score / 10.0  # Confidence inverse to complexity
+        )
+        
+        if self.verbose:
+            logger.info(f"Enhanced plan complete: {enhanced_plan.summary()}")
+            logger.info(f"Steps: {steps}, Complexity: {complexity.score:.1f}, Risk: {risks.overall_risk_score:.2f}")
+            
+        return enhanced_plan
+    
+    def _is_parallelizable(self, step: PlanStep) -> bool:
+        """Determine if a step can be parallelized.
+        
+        Args:
+            step: Plan step to evaluate
+            
+        Returns:
+            True if step can potentially run in parallel
+        """
+        # For now, simple heuristic: steps without dependencies and that are analysis-heavy
+        has_no_deps = len(step.dependencies) == 0
+        is_analysis = "analyze" in step.description.lower() or "research" in step.description.lower()
+        return has_no_deps and is_analysis
+    
+    def _select_execution_strategy(
+        self, complexity: ComplexityAnalysis, risks: RiskAssessment
+    ) -> ExecutionStrategy:
+        """Select execution strategy based on complexity and risks.
+        
+        High risk (>0.7) -> CONSERVATIVE
+        Simple (<4 complexity) -> DIRECT  
+        Everything else -> BALANCED
+        
+        Args:
+            complexity: Complexity analysis
+            risks: Risk assessment
+            
+        Returns:
+            Selected execution strategy
+        """
+        if risks.overall_risk_score > 0.7:
+            if self.verbose:
+                logger.info("Selecting CONSERVATIVE strategy due to high risk")
+            return ExecutionStrategy.CONSERVATIVE
+        elif complexity.score < 4:
+            if self.verbose:
+                logger.info("Selecting DIRECT strategy for simple task")
+            return ExecutionStrategy.DIRECT
+        else:
+            if self.verbose:
+                logger.info("Selecting BALANCED strategy")
+            return ExecutionStrategy.BALANCED
 
     async def create_plan(
         self,
