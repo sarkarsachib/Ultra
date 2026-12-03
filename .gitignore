@@ -200,3 +200,9 @@ cython_debug/
 
 # node
 node_modules
+
+# ultra local config (may contain secrets)
+ultra.toml
+
+# ultra runtime state: event log, sessions, spools, cursors
+.ultra/

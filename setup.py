@@ -34,6 +34,17 @@ setup(
         "pydantic_core>=2.27.2,<2.28.0",
         "colorama~=0.4.6",
     ],
+    extras_require={
+        # Optional voice adapters for `python -m ultra voice`; the kernel and its
+        # tools import and run without them, degrading with a named backend.
+        "voice": ["pyttsx3>=2.90", "faster-whisper>=1.0"],
+        # PicoGK runtime bridge (community bindings). Ships win-x64/osx-arm64
+        # runtimes; on Linux set PICOGK_RUNTIME_PATH to a local build.
+        "shape": ["pycogk>=0.3"],
+        # Local decision model for `decision.decide`; without it the tool falls
+        # back to the hosted Jev backend or reports which one to install.
+        "decide": ["laya>=0.1"],
+    },
     classifiers=[
         "Programming Language :: Python :: 3",
         "Programming Language :: Python :: 3.12",
