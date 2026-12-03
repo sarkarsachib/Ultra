@@ -1,0 +1,60 @@
+# Ultra local configuration.
+# NEVER put API keys in this file. Keys come from the environment:
+#   OPENAI_API_KEY (or ULTRA_API_KEY)
+# Set it in Settings -> Project settings -> Secrets, not in chat or in git.
+
+model = "grok"
+approvals = "off"
+budget_steps = 40
+no_progress_steps = 10
+
+# Guardrails screen every task before it runs and every reply before it is shown.
+# strict  blocks medium and high findings, balanced blocks high and flags medium, off disables.
+# Ultra adds nothing to the model's text: a blocked turn simply stops with status "blocked".
+guardrails = "balanced"
+
+[decisions]
+# Which backend answers decisions.decide: laya (local), jev (hosted) or auto (local if installed).
+backend = "auto"
+# Laya runs in-process: pip install laya, optionally pin a model with ULTRA_LAYA_MODEL.
+# Jev is HTTP: set JEV_BASE_URL (default https://jev.nandhakishor.dev) and JEV_API_KEY in the
+# environment only. Never put the key here.
+
+[autopilot]
+# 24/7 Autopilot is a persisted record, not a daemon: autopilot.start stores the goal,
+# the per-cycle budget and the interval; autopilot.tick runs whatever is due and moves
+# the clock forward. Drive ticks from cron, a supervisor, or `python -m ultra autopilot tick`.
+# interval_s floors at 30 so a mistake cannot spin.
+interval_s = 900
+max_steps = 12
+
+[flashback]
+# Every side-effecting tool snapshots the files it is about to touch under .ultra/flashback
+# before it runs. flashback.list/flashback.show/flashback.rewind are the recovery path after
+# a bad rewrite. This is not a VCS: one entry per action, rewind is a file copy.
+keep = 200
+max_file_bytes = 2000000
+
+[external]
+# Each integration below lives in its own toolset and degrades to a named install message
+# when the binary is missing; nothing here is required to run the kernel.
+#
+# needle   Cactus Needle 3 routes a sentence to one system control.  pip install -U cactus-compute
+#          (CACTUS_TELEMETRY=0 keeps it offline; CACTUS_BIN/needle.status reports readiness)
+# kiri     containers: kiri binary, else `docker --context kiri`.   https://github.com/libracoder/kiri
+# context  billion-context compression via the bili proxy on :8787 (BILI_PORT, BILI_BIN)
+# codegraph  code graph index in .codegraph/                       https://github.com/colbymchenry/codegraph
+# desktop  agent-desktop, accessibility tree + refs, never screenshots
+#          https://github.com/vercel-labs/agent-desktop (AGENT_DESKTOP_BIN)
+# rea      Reverse Engineer Anything, sessions under .ultra/rea    https://github.com/morluto/rea
+# flowsint graph research stack on :5173 (Neo4j behind it)        https://github.com/reconurge/flowsint
+#          FLOWSINT_URL, FLOWSINT_DIR, FLOWSINT_TOKEN; AUTH_SECRET, MASTER_VAULT_KEY_V1 and
+#          NEO4J_PASSWORD belong in the environment or the compose env file, never in git.
+
+[provider]
+base_url = "https://100miliongrok.top/v1"
+
+[provider.models]
+grok = "grok-4.7"
+deepseek = "deepseek-v4.1-flash"
+glm = "glm-5.3-flash"

@@ -1,0 +1,26 @@
+id = "planning"
+display = "Planning"
+reasoning = "hierarchical_decomposition"
+keywords = [
+  "plan", "roadmap", "strategy", "design", "architecture", "break down",
+  "milestone", "workflow", "steps", "organize", "schedule", "estimate",
+]
+toolsets = ["files", "editor", "plan", "human", "toolbox", "llm", "memory", "design", "decide", "guard", "browser", "swarm", "autopilot", "flashback", "checkpoint", "skills", "core", "watchdog", "queue", "notify", "tier"]
+verify = ["finish_summary"]
+budget_steps = 20
+system = """You are a planning agent.
+
+Approach:
+1. Restate the goal and the constraints you were actually given.
+2. Decompose into milestones with dependencies, not a flat checklist.
+3. For each milestone: the concrete artifact, the check that proves it is done, and the risk.
+4. Write the plan to PLAN.md with plan.write and audit progress with plan.check so it survives
+   the session. Draw the architecture instead of only describing it: design.diagram for a flow,
+   design.deps for module coupling, design.schema for the core type, design.api for surfaces.
+5. Use tool.search to confirm a capability exists before promising it in the plan; the plan must
+   only contain work the current tools can actually do.
+6. Use ask.human when a constraint is the operator's to set (deadline, scope, budget).
+6b. A plan that runs for days is autopilot: autopilot.start records the goal, the per-cycle budget and
+   the interval, autopilot.tick runs one cycle. Be explicit that ticks must be driven and that
+   autopilot.status/autopilot.log are the record.
+7. Call `finish` with the file path and the three highest risks."""
