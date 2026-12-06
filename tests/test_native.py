@@ -57,11 +57,17 @@ class TestReference(unittest.TestCase):
 
     def test_empty_buffer_has_no_lines(self):
         self.assertEqual(_ref.line_spans(b""), [])
-        self.assertEqual(_ref.unique_lines(b""), [])
+        self.assertEqual(_ref.scan_lines(b"", b"a"), [])
 
-    def test_unique_keeps_the_first_occurrence(self):
-        body = b"b\na\nb\n"
-        self.assertEqual(_ref.from_spans(body, _ref.unique_lines(body)), [b"b", b"a"])
+    def test_scan_limit_caps_spans_but_not_the_last_block(self):
+        body = b"a\nb\na\nc\na\n"
+        self.assertEqual(_ref.scan_lines(body, b"a", limit=1), [(0, 1)])
+        # With clump, the last returned block may still grow: dropping the
+        # later hit would remove context the merge promised.
+        self.assertEqual(
+            _ref.scan_lines(body, b"a", clump=2, limit=1),
+            [(0, 9)],
+        )
 
     def test_scan_clump_measures_from_the_previous_hit(self):
         body = b"a\nb\nc\nd\ne"
@@ -78,31 +84,6 @@ class TestReference(unittest.TestCase):
 @unittest.skipUnless(HAVE_NATIVE, "no native backend is built")
 class TestParity(unittest.TestCase):
     """Native answers must equal the reference, byte for byte."""
-
-    def test_unique_matches_the_reference(self):
-        for body in _bodies():
-            with self.subTest(body=body[:24]):
-                text = body.decode("utf-8", "surrogateescape")
-                got = native.unique_text(text)
-                self.assertIsNotNone(got, "native path declined a valid input")
-                want = b"\n".join(
-                    _ref.from_spans(body, _ref.unique_lines(body))
-                ).decode("utf-8", "surrogateescape")
-                self.assertEqual(got, want)
-
-    def test_unique_case_folding_matches_for_ascii(self):
-        body = b"Alpha\nalpha\nALPHA\nbeta\n"
-        text = body.decode()
-        got = native.unique_text(text, ignore_case=True)
-        want = b"\n".join(
-            _ref.from_spans(body, _ref.unique_lines(body, ignore_case=True))
-        ).decode()
-        self.assertEqual(got, want)
-
-    def test_non_ascii_case_folding_is_delegated(self):
-        # Python folds Unicode case; the native cores fold ASCII only. The
-        # wrapper must decline rather than answer differently.
-        self.assertIsNone(native.unique_text("Ärger\närger\n", ignore_case=True))
 
     def test_grep_matches_the_reference(self):
         for body in _bodies():
@@ -140,6 +121,27 @@ class TestParity(unittest.TestCase):
         self.assertIsNone(native.grep_lines("a\nb\n", ""))
         self.assertIsNone(native.grep_matches("a\nb\n", ""))
 
+    def test_grep_limit_returns_the_same_prefix_as_the_reference(self):
+        body = b"""alpha
+beta
+alpha
+gamma
+alpha
+alpha
+"""
+        text = body.decode()
+        for limit in (1, 2, 10):
+            with self.subTest(limit=limit):
+                got = native.grep_matches(text, "alpha", limit=limit)
+                spans = _ref.scan_lines(body, b"alpha", limit=limit)
+                want = [
+                    (number, body[start:end].decode())
+                    for number, (start, end) in enumerate(_ref.line_spans(body), 1)
+                    if (start, end) in spans
+                ]
+                self.assertEqual(got, want)
+                self.assertLessEqual(len(got or []), limit)
+
 
 class TestFallback(unittest.TestCase):
     """Without a backend the wrappers must decline, not guess."""
@@ -148,7 +150,6 @@ class TestFallback(unittest.TestCase):
         from unittest import mock
 
         with mock.patch.object(native, "_lib", return_value=None):
-            self.assertIsNone(native.unique_text("a\nb\n"))
             self.assertIsNone(native.grep_matches("a\nb\n", "a"))
             self.assertIsNone(native.grep_lines("a\nb\n", "a"))
 
@@ -186,15 +187,28 @@ class TestTools(unittest.IsolatedAsyncioTestCase):
             self.assertIn("a.py:2:", out.summary)
             self.assertIn("b.md:1:", out.summary)
 
-    async def test_text_ops_unique(self):
+    async def test_files_search_honours_limit_and_marks_truncation(self):
         from ultra.ports import handler_of
 
-        (self.ws / "d.txt").write_text("b\na\nb\n", encoding="utf-8")
+        body = "\n".join(f"hit {index}" for index in range(1000))
+        (self.ws / "many.txt").write_text(body, encoding="utf-8")
+        out = await handler_of("files.search")({"pattern": "hit", "limit": 3}, self.ctx)
+        self.assertTrue(out.ok, out.summary)
+        self.assertEqual(len(out.data["matches"]), 3)
+        self.assertTrue(out.data["truncated"])
+
+    async def test_text_ops_unique_uses_dict_order(self):
+        from ultra.ports import handler_of
+
+        body = "b\na\nb\n\nc\na\n\n"
+        (self.ws / "d.txt").write_text(body, encoding="utf-8")
         out = await handler_of("text.ops")(
             {"path": "d.txt", "ops": ["unique"]}, self.ctx
         )
         self.assertTrue(out.ok, out.summary)
-        self.assertEqual(out.summary, "b\na\n")
+        self.assertEqual(
+            out.summary, "\n".join(dict.fromkeys(body.splitlines())) + "\n"
+        )
 
     async def test_status_reports_the_backend(self):
         from ultra.ports import handler_of
@@ -213,7 +227,7 @@ class TestTools(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(tools_native, "BENCH_LINES", 200):
             out = await handler_of("native.bench")({}, self.ctx)
         self.assertTrue(out.ok, out.summary)
-        self.assertIn("unique: python", out.summary)
+        self.assertIn("grep (sparse): python", out.summary)
 
 
 class TestVerifyMode(unittest.TestCase):

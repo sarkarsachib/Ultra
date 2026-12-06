@@ -377,22 +377,30 @@ async def files_search(args: dict, ctx: ToolContext) -> ToolOutcome:
         except OSError:
             continue
         scanned += 1
+        remaining = limit - len(hits)
         # A literal pattern asks the same question in both engines, so the native
         # scan may answer it and report the line numbers itself; a real regex
-        # stays with ``re`` so the semantics never drift.
+        # stays with ``re`` so the semantics never drift. ``remaining`` is passed
+        # into the scan so a large file with many matches is not read to the end
+        # for a page of results the caller will never see.
         found = None
-        if literal:
+        if literal and remaining > 0:
             found = await asyncio.to_thread(
-                _native.grep_matches, raw.decode("utf-8", "ignore"), args["pattern"]
+                _native.grep_matches,
+                raw.decode("utf-8", "ignore"),
+                args["pattern"],
+                limit=remaining,
             )
         if found is None:
-            found = [
-                (number, line)
+            found = []
+            if remaining > 0:
                 for number, line in enumerate(
                     raw.decode("utf-8", "ignore").splitlines(), 1
-                )
-                if regex.search(line)
-            ]
+                ):
+                    if regex.search(line):
+                        found.append((number, line))
+                        if len(found) >= remaining:
+                            break
         for number, line in found:
             hits.append(f"{rel}:{number}: {line.strip()[:200]}")
             if len(hits) >= limit:

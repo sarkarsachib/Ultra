@@ -6,21 +6,21 @@ modules and no build step at install time are required.
 
 | Backend | Source | Needs | Used for |
 | --- | --- | --- | --- |
-| Rust (preferred) | `rust/src/lib.rs` | `cargo` | literal search via `memchr`/`memmem`, line scanning, dedup |
+| Rust (preferred) | `rust/src/lib.rs` | `cargo` | literal line scanning via `memchr`/`memmem`, with an optional hit limit |
 | C++ (always present) | `cpp/uu_core.cpp` | a C++17 compiler, no libraries | the same contract, so a host without Rust still gets the fast path |
 | Python (floor) | `_ref.py` | nothing | fallback and the reference every native answer is checked against |
 
 ## Contract
 
-The ABI is `uu_abi_version`, `uu_backend`, `uu_scan_lines`, `uu_unique_lines`
-and `uu_free`. A library that reports a different ABI is ignored rather than
-called with the wrong signature.
+The ABI (revision 2) is `uu_abi_version`, `uu_backend`, `uu_scan_lines` and
+`uu_free`. A library that reports a different ABI is ignored rather than called
+with the wrong signature.
 
-The native primitives only answer questions that are *identical* to the Python
-reference: literal line search (with invert/clump), and first-occurrence
-deduplication. A regex, an empty needle, or a non-ASCII case fold is handed
-back to Python instead of guessed at. Regex work stays in `re`; the cores are
-not a regex engine.
+The native primitive only answers a question that is *identical* to the Python
+reference: literal line search, with invert/clump and a cap on returned spans.
+A regex is handed back to Python instead of guessed at. Regex work stays in
+`re`; the cores are not a regex engine. `max_hits` is part of the ABI so a
+caller that needs one page of results does not scan a large file to the end.
 
 Spans are `(start, end)` byte offsets whose slice is exactly the line, with the
 `\n` terminator and a preceding `\r` excluded. An empty buffer has no lines and
@@ -43,11 +43,13 @@ backend, its library path and why a backend was skipped.
 
 ## What uses it
 
-* `files.search` for literal patterns (regex patterns and line numbers keep
-  their Python behaviour).
-* `text.ops` with the `unique` operation.
+* `files.search` for literal patterns, including its `limit` (regex patterns
+  and line numbers keep their Python behaviour).
 
-Everything else, including all regex search, remains pure Python.
+Everything else, including all regex search, remains pure Python. `text.ops`
+with `unique` used to call a native hash set; once the Python baseline was
+replaced with `dict.fromkeys`, the native path lost at every size measured
+(1.3x to 3.5x slower), so it was removed rather than kept as a slower option.
 
 ## Measured on this host
 
@@ -57,18 +59,24 @@ native output with Python before timing it:
 
 | Workload | Python | Native | Ratio |
 | --- | --- | --- | --- |
-| `unique`, 20,000 lines / 500 distinct | 59.2 ms | 1.2 ms | 51x |
-| `unique`, 20,000 lines / 10,000 distinct | 1110 ms | 6.2 ms | 180x |
 | `grep`, 20,000 lines / 500 distinct | 1.2 ms | 0.7 ms | 1.7x |
 | `grep`, 100,000 lines / 50,000 distinct | 10.3 ms | 4.7 ms | 2.2x |
+| `unique` (`dict.fromkeys` baseline vs removed native) | 2.1 ms | 7.3 ms | 0.29x |
 
-Dedup is the large win because the Python path is a list scan (quadratic on
-repeated lines) while the cores use a hash set. Search gains much less: Python's
-`in` is already a C-level substring scan, so the native path wins 1.7-2.2x on
-large buffers and can be slower (0.7x on 20,000 lines where almost every line
-matches) because the wrapper still has to decode each hit. That is why the
-search path is measured rather than assumed; `native.bench` reproduces these
-numbers on the host it runs on.
+Search gains are real but modest: Python's `in` is already a C-level substring
+scan, so the native path wins 1.7-2.2x on large buffers and can be slower (0.7x
+on 20,000 lines where almost every line matches) because the wrapper still has
+to decode each hit. That is why the search path is measured rather than
+assumed; `native.bench` runs a sparse and a dense search and reports both.
+
+The last row is the reason there is no native dedup: `dict.fromkeys` dedups in
+C, and at 5,000/20,000/100,000 lines it was 1.3x to 3.5x faster than the native
+hash set. The native path was cut instead of documented as an alternative.
+
+`max_hits` is what makes the `files.search` limit real. On a 20 MB buffer whose
+first line matches, a `limit=1` scan returns in under 0.1 ms while the same scan
+without a limit takes 555 ms; a match near the end costs the full scan either
+way (31 ms), as it must.
 
 ## Limits and what was not verified
 

@@ -23,11 +23,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use memchr::{memchr, memmem};
 
 /// ABI revision; must match `kAbi` in the C++ backend and `ABI` in Python.
-const ABI: i32 = 1;
+const ABI: i32 = 2;
 
 /// Result codes shared by both backends.
 const ERR_ARGS: i64 = -1;
-const ERR_SUBSET: i64 = -2;
 
 #[no_mangle]
 pub extern "C" fn uu_abi_version() -> i32 {
@@ -66,26 +65,6 @@ fn spans_to_ptr(spans: &[(usize, usize)]) -> *mut i64 {
     Box::into_raw(boxed) as *mut i64
 }
 
-/// Iterate `(start, end)` spans of the lines in `buf`, where `end` excludes the
-/// newline and any trailing carriage return.
-fn line_spans(buf: &[u8]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        let end = match memchr(b'\n', &buf[pos..]) {
-            Some(off) => pos + off,
-            None => buf.len(),
-        };
-        let mut line_end = end;
-        if line_end > pos && buf[line_end - 1] == b'\r' {
-            line_end -= 1;
-        }
-        out.push((pos, line_end));
-        pos = end + 1;
-    }
-    out
-}
-
 /// Slice a raw pointer pair into a `&[u8]`, treating null+0 as empty.
 unsafe fn as_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if ptr.is_null() || len == 0 {
@@ -97,10 +76,12 @@ unsafe fn as_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 
 /// Scan a text buffer line by line, keeping lines that match `pattern`.
 ///
-/// `pattern` is a regex (the C++ backend only does literals, so callers that
-/// need identical behaviour for a literal use `uu_scan_lines` with the literal
-/// escaped, and the Python layer decides which). `invert` keeps non-matching
-/// lines; `clump` merges matches at most that many lines apart.
+/// `needle` is a literal, deliberately: it is the same contract the C++ backend
+/// implements, so a caller can switch backends without the result changing.
+/// Regex work stays in Python's `re`, whose dialect differs in ways a parity
+/// test cannot paper over. `invert` keeps non-matching lines; `clump` merges
+/// matches at most that many lines apart; `max_hits` caps returned spans (0 is
+/// unlimited) so a caller needing a prefix does not scan a large file in full.
 ///
 /// # Safety
 /// `buf`/`needle` must be valid for `len`/`nlen` bytes; `out`/`count` must be
@@ -114,6 +95,7 @@ pub unsafe extern "C" fn uu_scan_lines(
     ignore_case: i32,
     invert: i32,
     clump: i32,
+    max_hits: usize,
     out: *mut *mut i64,
     count: *mut usize,
 ) -> i32 {
@@ -131,55 +113,55 @@ pub unsafe extern "C" fn uu_scan_lines(
             // the whole file back at the caller.
             return Err(ERR_ARGS);
         }
-        // The needle is a literal, deliberately: it is the same contract the
-        // C++ backend implements, so a caller can switch backends without the
-        // result changing. Regex work stays in Python's `re`, whose dialect
-        // differs from `regex` in ways a parity test cannot paper over.
-        let spans = line_spans(hay);
-        let keep: Vec<(usize, usize)> = spans
-            .iter()
-            .copied()
-            .filter(|(start, end)| {
-                let hit = if pat.is_empty() {
-                    false
-                } else {
-                    let line = &hay[*start..*end];
-                    if ignore_case != 0 {
-                        // Case-insensitive matching on bytes: fold ASCII, the
-                        // only folding that is unambiguous without decoding.
-                        let lowered: Vec<u8> = line.iter().map(u8::to_ascii_lowercase).collect();
-                        let needle: Vec<u8> = pat.iter().map(u8::to_ascii_lowercase).collect();
-                        memmem::find(&lowered, &needle).is_some()
-                    } else {
-                        memmem::find(line, pat).is_some()
-                    }
-                };
-                hit != (invert != 0)
-            })
-            .collect();
-
-        if keep.is_empty() {
-            return Ok(Vec::new());
-        }
-        if clump <= 0 {
-            return Ok(keep);
-        }
+        let needle_lower: Vec<u8> = pat.iter().map(u8::to_ascii_lowercase).collect();
         // Merge hits that are at most `clump` lines apart, ripgrep style: the
         // distance is measured from the previous hit, not from the start of the
         // block, so a long run of hits stays one block however long it gets.
-        let line_of: std::collections::HashMap<usize, usize> =
-            spans.iter().enumerate().map(|(i, (s, _))| (*s, i)).collect();
+        // Doing it in the same pass as the scan lets max_hits stop the scan
+        // instead of filtering a fully materialised line list.
         let mut merged: Vec<(usize, usize)> = Vec::new();
         let mut last_hit: i64 = -1;
-        for (start, end) in keep {
-            let line_no = line_of.get(&start).copied().unwrap_or(0) as i64;
-            match merged.last_mut() {
-                Some(last) if last_hit >= 0 && line_no - last_hit <= clump as i64 => {
-                    last.1 = end;
-                }
-                _ => merged.push((start, end)),
+        let mut line_no: i64 = 0;
+        let mut pos = 0usize;
+        // Walk lines lazily. Building a span list first would touch the whole
+        // buffer even when max_hits lets the caller stop after a few matches.
+        while pos < hay.len() {
+            let end = match memchr(b'\n', &hay[pos..]) {
+                Some(off) => pos + off,
+                None => hay.len(),
+            };
+            let mut line_end = end;
+            if line_end > pos && hay[line_end - 1] == b'\r' {
+                line_end -= 1;
             }
-            last_hit = line_no;
+            let line = &hay[pos..line_end];
+            let hit = if pat.is_empty() {
+                false
+            } else if ignore_case != 0 {
+                // Case-insensitive matching on bytes: fold ASCII, the only
+                // folding that is unambiguous without decoding.
+                let lowered: Vec<u8> = line.iter().map(u8::to_ascii_lowercase).collect();
+                memmem::find(&lowered, &needle_lower).is_some()
+            } else {
+                memmem::find(line, pat).is_some()
+            };
+            if hit != (invert != 0) {
+                if clump > 0 && last_hit >= 0 && line_no - last_hit <= clump as i64 {
+                    if let Some(last) = merged.last_mut() {
+                        last.1 = line_end;
+                    }
+                } else {
+                    // The cap counts blocks; the last block may still grow
+                    // above, because truncating it would drop promised context.
+                    if max_hits != 0 && merged.len() >= max_hits {
+                        break;
+                    }
+                    merged.push((pos, line_end));
+                }
+                last_hit = line_no;
+            }
+            pos = end + 1;
+            line_no += 1;
         }
         Ok(merged)
     }));
@@ -197,63 +179,4 @@ pub unsafe extern "C" fn uu_scan_lines(
     }
 }
 
-/// Keep the first occurrence of each distinct line, preserving order.
-///
-/// The Python reference is a list scan, which is quadratic when a file repeats
-/// a line many times; this is a hash set with a small-vector fast path for the
-/// common case of few duplicates.
-///
-/// # Safety
-/// `buf` must be valid for `len` bytes; `out`/`count` must be writable.
-#[no_mangle]
-pub unsafe extern "C" fn uu_unique_lines(
-    buf: *const u8,
-    len: usize,
-    ign_case: i32,
-    out: *mut *mut i64,
-    count: *mut usize,
-) -> i32 {
-    if out.is_null() || count.is_null() {
-        return ERR_ARGS as i32;
-    }
-    *out = std::ptr::null_mut();
-    *count = 0;
 
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let hay = as_slice(buf, len);
-        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        for (start, end) in line_spans(hay) {
-            let mut key = hay[start..end].to_vec();
-            if ign_case != 0 {
-                key.make_ascii_lowercase();
-            }
-            if seen.insert(key) {
-                // Content span, terminator excluded, like uu_scan_lines.
-                spans.push((start, end));
-            }
-        }
-        spans
-    }));
-
-    match result {
-        Ok(spans) => {
-            *count = spans.len();
-            *out = spans_to_ptr(&spans);
-            0
-        }
-        Err(_) => ERR_ARGS as i32,
-    }
-}
-
-/// Canonical JSON writer is only in the C++ backend; Rust reports "unsupported"
-/// so the loader routes `canon` to C++ or Python. Both are correct; this keeps
-/// one implementation of the key-ordering-sensitive code.
-#[no_mangle]
-pub extern "C" fn uu_canon(
-    _value: *const std::ffi::c_void,
-    _out: *mut u8,
-    _cap: usize,
-) -> i64 {
-    ERR_SUBSET
-}

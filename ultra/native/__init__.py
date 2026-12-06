@@ -1,9 +1,9 @@
 """ctypes bridge to the native cores in ``cpp/`` and ``rust/``.
 
 Both cores expose one flat C ABI (``uu_abi_version``, ``uu_backend``,
-``uu_scan_lines``, ``uu_unique_lines``, ``uu_free``), so the same
-Python wrapper drives either of them. Nothing here needs ``Python.h``: the
-libraries are plain shared objects loaded with ``ctypes``.
+``uu_scan_lines``, ``uu_free``), so the same Python wrapper drives either of
+them. Nothing here needs ``Python.h``: the libraries are plain shared objects
+loaded with ``ctypes``.
 
 Selection order is Rust, then C++, then pure Python:
 
@@ -23,14 +23,16 @@ for input whose native behaviour is provably the same as the Python reference.
 Anything ambiguous (a regex dialect, a non-ASCII case fold, an empty pattern)
 is delegated instead of guessed. A canonical JSON writer was built and then
 removed: struct-by-struct marshalling through ctypes made it 16x slower than
-``json.dumps``, and a slower path is not an optimisation.
+``json.dumps``, and a slower path is not an optimisation. Line deduplication
+was removed for the same reason once ``dict.fromkeys`` was measured: Python's
+C-level dict beat the native hash set at every size tested, so no native dedup
+path remains.
 """
 
 from __future__ import annotations
 
 import ctypes
 import os
-import re
 import sys
 import threading
 from pathlib import Path
@@ -38,7 +40,7 @@ from pathlib import Path
 
 #: ABI revision understood by this wrapper. A library reporting anything else is
 #: ignored rather than called with the wrong signature.
-ABI = 1
+ABI = 2
 
 #: When true, every native answer is re-derived with the Python reference and a
 #: mismatch falls back instead of being returned. Off by default because it costs
@@ -113,18 +115,11 @@ def _bind(lib: ctypes.CDLL, name: str) -> None:
         ctypes.c_int,
         ctypes.c_int,
         ctypes.c_int,
+        ctypes.c_size_t,
         span_out,
         ctypes.POINTER(ctypes.c_size_t),
     ]
     lib.uu_scan_lines.restype = ctypes.c_int
-    lib.uu_unique_lines.argtypes = [
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-        ctypes.c_int,
-        span_out,
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    lib.uu_unique_lines.restype = ctypes.c_int
 
     if lib.uu_abi_version() != ABI:
         raise NativeError(
@@ -242,7 +237,13 @@ def _spans(lib, raw, count: int) -> list[tuple[int, int]]:
 
 
 def _scan_spans(
-    lib, data: bytes, needle: bytes, ignore_case: bool, invert: bool, clump: int
+    lib,
+    data: bytes,
+    needle: bytes,
+    ignore_case: bool,
+    invert: bool,
+    clump: int,
+    max_hits: int = 0,
 ) -> list[tuple[int, int]]:
     raw = ctypes.POINTER(ctypes.c_int64)()
     count = ctypes.c_size_t(0)
@@ -254,22 +255,12 @@ def _scan_spans(
         int(ignore_case),
         int(invert),
         clump,
+        max(0, int(max_hits)),
         ctypes.byref(raw),
         ctypes.byref(count),
     )
     if rc != 0:
         raise NativeError(f"uu_scan_lines returned {rc}")
-    return _spans(lib, raw, count.value)
-
-
-def _unique_spans(lib, data: bytes, ignore_case: bool) -> list[tuple[int, int]]:
-    raw = ctypes.POINTER(ctypes.c_int64)()
-    count = ctypes.c_size_t(0)
-    rc = lib.uu_unique_lines(
-        data, len(data), int(ignore_case), ctypes.byref(raw), ctypes.byref(count)
-    )
-    if rc != 0:
-        raise NativeError(f"uu_unique_lines returned {rc}")
     return _spans(lib, raw, count.value)
 
 
@@ -359,12 +350,17 @@ def grep_lines(
         return None
 
 
-def grep_matches(text: str, needle: str, *, ignore_case: bool = False) -> list | None:
+def grep_matches(
+    text: str, needle: str, *, ignore_case: bool = False, limit: int = 0
+) -> list | None:
     """``[(line_number, line), ...]`` for the lines containing ``needle``.
 
     One-based line numbers, matching ``enumerate(splitlines(), 1)``, so the caller
-    formats ``path:line: text`` exactly as it would have from Python. Returns
-    ``None`` when no native backend can answer and the caller should loop itself.
+    formats ``path:line: text`` exactly as it would have from Python. ``limit``
+    stops the native scan after that many matches (0 means all), which is what
+    keeps a ``files.search`` with a small limit from reading a large file to the
+    end. Returns ``None`` when no native backend can answer and the caller should
+    loop itself.
     """
     lib = _lib()
     data = _encode(text)
@@ -374,13 +370,14 @@ def grep_matches(text: str, needle: str, *, ignore_case: bool = False) -> list |
     if ignore_case and (any(b > 0x7F for b in data) or any(b > 0x7F for b in hay)):
         return None
     try:
-        spans = _scan_spans(lib, data, hay, ignore_case, False, 0)
+        wanted = max(0, int(limit))
+        spans = _scan_spans(lib, data, hay, ignore_case, False, 0, wanted)
         if not _sane(spans, len(data)):
             raise NativeError("uu_scan_lines returned impossible spans")
         if VERIFY:
             from ultra.native._ref import scan_lines as ref_scan
 
-            expected = ref_scan(data, hay, ignore_case=ignore_case)
+            expected = ref_scan(data, hay, ignore_case=ignore_case, limit=wanted)
             if [tuple(s) for s in spans] != [tuple(s) for s in expected]:
                 raise NativeError("scan_lines disagreed with the reference")
         # Line numbers come from counting newlines before each hit, which is a
@@ -398,34 +395,4 @@ def grep_matches(text: str, needle: str, *, ignore_case: bool = False) -> list |
             previous = start
         return numbered
     except (NativeError, OSError, ValueError, UnicodeError):
-        return None
-
-
-def unique_text(text: str, ignore_case: bool = False) -> str | None:
-    """Deduplicate lines natively, or ``None`` if no native backend has it.
-
-    Returns the first occurrence of each distinct line, joined by ``\n`` (no
-    trailing newline), which the caller turns into its own output shape. Case
-    folding is ASCII-only, so a case-insensitive request on non-ASCII text falls
-    back to Python's Unicode-aware rules instead of silently differing.
-    """
-    from ultra.native._ref import unique_lines as ref_unique
-
-    lib = _lib()
-    data = _encode(text)
-    if lib is None or data is None:
-        return None
-    if ignore_case and any(byte > 0x7F for byte in data):
-        # Python folds Unicode case; memchr-level folding does not. Not equal.
-        return None
-    try:
-        spans = _unique_spans(lib, data, ignore_case)
-        if not _sane(spans, len(data)):
-            raise NativeError("unique_lines returned impossible spans")
-        if VERIFY:
-            expected = ref_unique(data, ignore_case)
-            if [tuple(s) for s in spans] != [tuple(s) for s in expected]:
-                raise NativeError("unique_lines disagreed with the reference")
-        return _decode_all([data[s:e] for s, e in spans])
-    except (NativeError, OSError, ValueError):
         return None

@@ -18,16 +18,16 @@
 // json.dumps() does for the same payload (6.07 ms vs 0.365 ms on a 20 KB body).
 // Keeping a slower path because it is "native" would be a regression dressed up
 // as an optimisation. The same reasoning removed a sha256 here (hashlib is
-// SHA-NI accelerated at 1357 MB/s).
+// SHA-NI accelerated at 1357 MB/s), and later removed line deduplication:
+// ``dict.fromkeys`` deduplicates in C at 2.1 ms for 20,000 lines while the
+// native hash set needed 7.3 ms, so the whole native dedup path was cut rather
+// than kept as a slower alternative.
 
 #include <cstdlib>
-#include <utility>
 #include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <string>
-#include <unordered_set>
 
 #if defined(_WIN32)
 #define UU_EXPORT extern "C" __declspec(dllexport)
@@ -40,7 +40,7 @@ namespace {
 // ABI revision. Bumped whenever a symbol's contract changes, so a stale .so
 // left in build/ by an earlier checkout is rejected instead of called with the
 // wrong signature.
-constexpr int kAbi = 1;
+constexpr int kAbi = 2;
 
 inline uint8_t lower(uint8_t c) {
     return (c >= 'A' && c <= 'Z') ? static_cast<uint8_t>(c + 32) : c;
@@ -97,11 +97,17 @@ UU_EXPORT const char* uu_backend(void) { return "cpp"; }
 // merging, and a merged span runs from the first hit to the last one, with the
 // intermediate newlines inside it for the caller to split again.
 //
+// ``max_hits`` caps the number of returned spans (0 means unlimited), so a
+// caller that only needs the first few matches can stop a large file from
+// being scanned in full. With ``clump`` the cap counts blocks, not lines, and
+// the last block may still grow: truncating it would drop context the merge
+// promised.
+//
 // On success *out holds no+1 int64 values: count, then start/end pairs, and the
 // caller releases it with uu_free. Returns 0, or -1 for bad arguments.
 UU_EXPORT int uu_scan_lines(const uint8_t* buf, size_t len, const uint8_t* needle,
                             size_t nlen, int ignore_case, int invert, int clump,
-                            int64_t** out, size_t* count) {
+                            size_t max_hits, int64_t** out, size_t* count) {
     if (out == nullptr || count == nullptr) return -1;
     *out = nullptr;
     *count = 0;
@@ -112,38 +118,14 @@ UU_EXPORT int uu_scan_lines(const uint8_t* buf, size_t len, const uint8_t* needl
         return -1;
     }
 
-    // First pass: how many lines match, so the result is allocated once.
-    int64_t hits = 0;
-    size_t pos = 0;
-    while (pos < len) {
-        const size_t start = pos;
-        const void* nl = std::memchr(buf + pos, '\n', len - pos);
-        size_t end = nl ? static_cast<size_t>(static_cast<const uint8_t*>(nl) - buf) : len;
-        size_t line_end = end;
-        if (line_end > start && buf[line_end - 1] == '\r') --line_end;
-        const bool found = (nlen == 0)
-                               ? false
-                               : find_literal(buf + start, line_end - start, needle,
-                                              nlen, ignore_case != 0, nullptr);
-        if (found != (invert != 0)) ++hits;
-        pos = (nl ? end + 1 : len);
-    }
-    if (hits == 0) {
-        *out = static_cast<int64_t*>(std::malloc(sizeof(int64_t)));
-        if (*out == nullptr) return -1;
-        (*out)[0] = 0;
-        return 0;
-    }
-
-    // Second pass: emit spans, merging when two hits are within ``clump`` lines.
-    int64_t* spans = static_cast<int64_t*>(std::malloc(sizeof(int64_t) * (hits * 2 + 1)));
-    if (spans == nullptr) return -1;
-    int64_t written = 0;
+    // One pass, growing the result as hits arrive: a counting pass would scan a
+    // large buffer twice and could not honour max_hits at all.
+    std::vector<int64_t> spans;  // start/end pairs, flat
     int64_t last_line = -1;
     int64_t block_start = -1;
     int64_t block_end = -1;
     int64_t line_no = 0;
-    pos = 0;
+    size_t pos = 0;
     while (pos < len) {
         const size_t start = pos;
         const void* nl = std::memchr(buf + pos, '\n', len - pos);
@@ -161,9 +143,12 @@ UU_EXPORT int uu_scan_lines(const uint8_t* buf, size_t len, const uint8_t* needl
                 block_end = static_cast<int64_t>(line_end);
             } else {
                 if (block_start >= 0) {
-                    spans[1 + written * 2] = block_start;
-                    spans[2 + written * 2] = block_end;
-                    ++written;
+                    spans.push_back(block_start);
+                    spans.push_back(block_end);
+                }
+                if (max_hits != 0 && spans.size() / 2 >= max_hits) {
+                    block_start = -1;
+                    break;
                 }
                 block_start = static_cast<int64_t>(start);
                 block_end = static_cast<int64_t>(line_end);
@@ -174,13 +159,20 @@ UU_EXPORT int uu_scan_lines(const uint8_t* buf, size_t len, const uint8_t* needl
         pos = (nl ? end + 1 : len);
     }
     if (block_start >= 0) {
-        spans[1 + written * 2] = block_start;
-        spans[2 + written * 2] = block_end;
-        ++written;
+        spans.push_back(block_start);
+        spans.push_back(block_end);
     }
-    spans[0] = written;
-    *out = spans;
-    *count = static_cast<size_t>(written);
+
+    const size_t rows = spans.size() / 2;
+    int64_t* flat = static_cast<int64_t*>(std::malloc(sizeof(int64_t) * (rows * 2 + 1)));
+    if (flat == nullptr) return -1;
+    flat[0] = static_cast<int64_t>(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        flat[1 + i * 2] = spans[i * 2];
+        flat[2 + i * 2] = spans[i * 2 + 1];
+    }
+    *out = flat;
+    *count = rows;
     return 0;
 }
 
@@ -188,50 +180,4 @@ UU_EXPORT int uu_scan_lines(const uint8_t* buf, size_t len, const uint8_t* needl
 // to remember which allocator produced a pointer.
 UU_EXPORT void uu_free(void* ptr) { std::free(ptr); }
 
-// Keep the first occurrence of each distinct line, preserving order.
-//
-// The Python reference is a list scan, quadratic on a file with tens of
-// thousands of repeated lines; here it is a hash set over the same spans.
-UU_EXPORT int uu_unique_lines(const uint8_t* buf, size_t len, int ign_case,
-                              int64_t** out, size_t* count) {
-    if (out == nullptr || count == nullptr) return -1;
-    *out = nullptr;
-    *count = 0;
-    if (buf == nullptr && len != 0) return -1;
 
-    std::unordered_set<std::string> seen;
-    std::vector<std::pair<int64_t, int64_t>> spans;
-    size_t pos = 0;
-    // ``pos < len``, not ``<=``: an empty buffer has no lines, matching
-    // str.splitlines(), and a trailing newline must not invent a last line.
-    while (pos < len) {
-        const size_t start = pos;
-        const void* nl = std::memchr(buf + pos, '\n', len - pos);
-        const size_t end = nl ? static_cast<size_t>(static_cast<const uint8_t*>(nl) - buf) : len;
-        size_t line_end = end;
-        if (line_end > start && buf[line_end - 1] == '\r') --line_end;
-        std::string probe(reinterpret_cast<const char*>(buf + start), line_end - start);
-        if (ign_case != 0) {
-            for (char& ch : probe) {
-                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
-            }
-        }
-        if (seen.insert(std::move(probe)).second) {
-            // Content span, terminator excluded, like uu_scan_lines.
-            spans.emplace_back(static_cast<int64_t>(start), static_cast<int64_t>(line_end));
-        }
-        if (!nl) break;
-        pos = end + 1;
-    }
-    int64_t* rows =
-        static_cast<int64_t*>(std::malloc(sizeof(int64_t) * (spans.size() * 2 + 1)));
-    if (rows == nullptr) return -1;
-    rows[0] = static_cast<int64_t>(spans.size());
-    for (size_t i = 0; i < spans.size(); ++i) {
-        rows[1 + i * 2] = spans[i].first;
-        rows[2 + i * 2] = spans[i].second;
-    }
-    *out = rows;
-    *count = spans.size();
-    return 0;
-}

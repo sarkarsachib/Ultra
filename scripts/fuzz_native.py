@@ -41,34 +41,36 @@ def _run(lib, cases: int, seed: int) -> int:
     for _ in range(cases):
         buf = b"".join(rng.choice(ALPHABET) for _ in range(rng.randrange(0, 160)))
 
-        for ignore_case in (False, True):
-            got = native._unique_spans(lib, buf, ignore_case)
-            want = _ref.unique_lines(buf, ignore_case)
-            if not _eq(got, want):
-                bad += 1
-
         for needle in rng.sample(NEEDLES, 3):
             for invert in (False, True):
                 for clump in (0, 1, 3):
-                    got = native._scan_spans(lib, buf, needle, False, invert, clump)
-                    want = _ref.scan_lines(buf, needle, invert=invert, clump=clump)
-                    if not _eq(got, want):
-                        bad += 1
+                    for limit in (0, 1, 3):
+                        got = native._scan_spans(
+                            lib, buf, needle, False, invert, clump, limit
+                        )
+                        want = _ref.scan_lines(
+                            buf, needle, invert=invert, clump=clump, limit=limit
+                        )
+                        if not _eq(got, want):
+                            bad += 1
 
-        # The wrapper path, including the line numbers it derives. Invalid
-        # bytes round-trip through surrogateescape, so this covers them too.
+        # The wrapper path, including the line numbers it derives and the prefix
+        # it returns under a limit. Invalid bytes round-trip through
+        # surrogateescape, so this covers them too.
         text = buf.decode("utf-8", "surrogateescape")
         for needle in (b"a", b"b", b" "):
-            got = native.grep_matches(text, needle.decode())
-            if got is None:
-                continue
-            want = [
+            full = [
                 (number, buf[start:end].decode("utf-8", "surrogateescape"))
                 for number, (start, end) in enumerate(_ref.line_spans(buf), 1)
                 if needle in buf[start:end]
             ]
-            if got != want:
-                bad += 1
+            for limit in (0, 1, 2):
+                got = native.grep_matches(text, needle.decode(), limit=limit)
+                if got is None:
+                    continue
+                want = full[:limit] if limit else full
+                if got != want:
+                    bad += 1
     return bad
 
 

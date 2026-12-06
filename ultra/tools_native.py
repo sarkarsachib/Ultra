@@ -1,9 +1,10 @@
 """Tools that report and benchmark the native core.
 
 Two jobs: say which backend is live and why (so a slow host or a missing
-toolchain is visible instead of mysterious), and measure the native paths
-against the Python reference on this machine instead of quoting numbers from
-someone else's.
+toolchain is visible instead of mysterious), and measure the remaining native
+path, literal search, against Python on this machine instead of quoting numbers
+from someone else's. Line dedup is not measured here because it is no longer
+native: ``dict.fromkeys`` beat the native hash set at every size tested.
 """
 
 from __future__ import annotations
@@ -60,17 +61,11 @@ def _bench() -> ToolOutcome:
             "no native backend is loaded; build one with scripts/build_native.sh"
         )
 
-    # A buffer where a third of the lines repeat, which is the shape that makes
-    # the Python list scan quadratic and the native hash set linear.
+    # Two buffers: a sparse match (a handful of hits) and a dense one (thousands
+    # of hits). Native search does not win the dense case, and the report says so
+    # rather than hiding it behind a friendly workload.
     rows = [f"row {index % (BENCH_LINES // 2)}" for index in range(BENCH_LINES)]
     text = "\n".join(rows) + "\n"
-
-    def py_unique(body: str) -> str:
-        seen: list[str] = []
-        for line in body.splitlines():
-            if line not in seen:
-                seen.append(line)
-        return "\n".join(seen)
 
     def py_grep(body: str, needle: str) -> list[tuple[int, str]]:
         return [
@@ -86,24 +81,34 @@ def _bench() -> ToolOutcome:
         # The reference answer is taken first, so the comparison is against the
         # Python result and never against the callable itself.
         expected = slow()
-        start = time.perf_counter()
         grabbed = fast()
-        native_s = time.perf_counter() - start
         if grabbed != expected:
             failures.append(f"{label}: native output differed from Python")
             return
-        start = time.perf_counter()
-        slow()
-        python_s = time.perf_counter() - start
+
+        def best(fn, runs: int = 5) -> float:
+            quickest = float("inf")
+            for _ in range(runs):
+                start = time.perf_counter()
+                fn()
+                quickest = min(quickest, time.perf_counter() - start)
+            return quickest
+
+        native_s = best(fast)
+        python_s = best(slow)
         ratio = python_s / native_s if native_s else 0.0
         results.append(
             f"{label}: python {python_s * 1000:.1f} ms, native {native_s * 1000:.1f} ms"
             f" ({ratio:.1f}x)"
         )
 
-    timed("unique", lambda: native.unique_text(text), lambda: py_unique(text))
     timed(
-        "grep",
+        "grep (sparse)",
+        lambda: native.grep_matches(text, "row 9999"),
+        lambda: py_grep(text, "row 9999"),
+    )
+    timed(
+        "grep (dense)",
         lambda: native.grep_matches(text, "row 7"),
         lambda: py_grep(text, "row 7"),
     )

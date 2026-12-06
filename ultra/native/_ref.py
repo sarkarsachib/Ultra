@@ -41,20 +41,6 @@ def from_spans(buf: bytes, spans: Iterable[tuple[int, int]]) -> list[bytes]:
     return [buf[start:end] for start, end in spans]
 
 
-def unique_lines(buf: bytes, ignore_case: bool = False) -> list[tuple[int, int]]:
-    """Spans of the first occurrence of each distinct line, in order."""
-    seen: set[bytes] = set()
-    out: list[tuple[int, int]] = []
-    for start, end in line_spans(buf):
-        key = buf[start:end]
-        if ignore_case:
-            key = key.lower()
-        if key not in seen:
-            seen.add(key)
-            out.append((start, end))
-    return out
-
-
 def scan_lines(
     buf: bytes,
     needle: bytes,
@@ -62,6 +48,7 @@ def scan_lines(
     ignore_case: bool = False,
     invert: bool = False,
     clump: int = 0,
+    limit: int = 0,
 ) -> list[tuple[int, int]]:
     """Spans of the lines containing ``needle`` (literal, not a regex).
 
@@ -69,7 +56,9 @@ def scan_lines(
     that are at most that many lines apart: the merged span runs from the first
     hit's start to the last hit's end, with the newlines left inside it. The
     gap is measured between consecutive hits, which is what ``-A``/``-B`` style
-    context means.
+    context means. ``limit`` caps the number of spans (0 means all); with
+    ``clump`` it caps blocks, and the last block may still grow, matching the
+    native cores.
     """
     if not needle and not invert:
         raise ValueError("empty needle")
@@ -82,13 +71,17 @@ def scan_lines(
         if found != invert:
             hits.append((line_no, start, end))
     if clump <= 0:
-        return [(start, end) for _, start, end in hits]
+        spans = [(start, end) for _, start, end in hits]
+        return spans[:limit] if limit > 0 else spans
     merged: list[tuple[int, int]] = []
     last_hit = -1
     for line_no, start, end in hits:
         if merged and last_hit >= 0 and line_no - last_hit <= clump:
             merged[-1] = (merged[-1][0], end)
-        else:
-            merged.append((start, end))
+            last_hit = line_no
+            continue
+        if limit > 0 and len(merged) >= limit:
+            break
+        merged.append((start, end))
         last_hit = line_no
     return merged
