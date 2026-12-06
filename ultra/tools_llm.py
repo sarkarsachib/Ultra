@@ -15,7 +15,7 @@ import json
 import re
 import textwrap
 
-from ultra import guard, watchdog
+from ultra import guard, native as _native, watchdog
 from ultra.ports import ToolContext, ToolOutcome, tool
 from ultra.tools import _contained, _truncate
 
@@ -178,6 +178,11 @@ def _apply(text: str, spec: dict) -> tuple[str, str | None]:
     if name == "sort":
         return _join(sorted(line for line in lines)), None
     if name == "unique":
+        # The native core dedups with a hash set; the loop below is a list scan,
+        # which is quadratic on a file that repeats a line thousands of times.
+        native = _native.unique_text(text)
+        if native is not None:
+            return (native + "\n") if native else "", None
         seen: list[str] = []
         for line in lines:
             if line not in seen:

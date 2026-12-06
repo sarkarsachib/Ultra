@@ -1,0 +1,20 @@
+[package]
+name = "uu_core"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra native core: byte scanning, dedup and canonical JSON over a C ABI"
+license = "MIT"
+
+[lib]
+# cdylib for ctypes; the crate also builds a test harness so the parity suite
+# can run under `cargo test` without Python.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+memchr = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

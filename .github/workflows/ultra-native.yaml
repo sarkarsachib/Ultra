@@ -1,0 +1,55 @@
+name: Ultra kernel and native cores
+
+on:
+  pull_request:
+    branches:
+      - '**'
+  push:
+    branches:
+      - '**'
+
+jobs:
+  rust-and-cpp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build both native cores
+        run: ./scripts/build_native.sh
+      - name: Native parity
+        run: PYTHONPATH=. python3 -m unittest -v tests.test_native
+      - name: Kernel suite
+        run: PYTHONPATH=. python3 -m unittest -v tests.test_ultra2
+      - name: Tool registry audit
+        run: |
+          PYTHONPATH=. python3 -c "import ultra.bootstrap; from ultra import ports; problems = ports.audit(); assert not problems, problems; print(f'{len(ports._REGISTRY)} tools, audit clean')"
+      - name: Native fuzz against the reference
+        run: python3 scripts/fuzz_native.py 2000
+
+  cpp-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the C++ core only
+        run: ./scripts/build_native.sh --cpp-only
+      - name: Native parity on the C++ core
+        env:
+          ULTRA_NATIVE: cpp
+        run: PYTHONPATH=. python3 -m unittest -v tests.test_native
+      - name: Kernel suite with the Python fallback
+        env:
+          ULTRA_NATIVE: python
+        run: PYTHONPATH=. python3 -m unittest -v tests.test_ultra2

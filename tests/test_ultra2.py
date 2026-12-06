@@ -455,6 +455,12 @@ class TestProviderConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             Settings.load("/nonexistent/ultra.toml")
 
+    def test_tier_routing_is_read_from_config(self):
+        on = Settings.load(self._config("tier_routing = true\n"))
+        self.assertTrue(on.tier_routing)
+        off = Settings.load(self._config("[provider]\n"))
+        self.assertFalse(off.tier_routing)
+
     def test_alias_and_base_url_resolution(self):
         tmp = Path(tempfile.mkdtemp(prefix="ultra-cfg-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -3777,6 +3783,14 @@ class TestTierRouting(Harness):
         self.assertEqual(result.summary, "primary answered")
         self.assertEqual(result.tier, "T1")
         self.assertEqual(cheap.index, 0)
+
+    def test_the_built_agent_can_enable_the_router_from_settings(self):
+        from ultra.bootstrap import build_agent
+
+        on = build_agent(Settings(workspace=self.ws, model="fake", tier_routing=True))
+        self.assertTrue(on.config["tier_routing"])
+        off = build_agent(Settings(workspace=self.ws, model="fake"))
+        self.assertFalse(off.config["tier_routing"])
 
 
 class TestReviewFixes(Harness):

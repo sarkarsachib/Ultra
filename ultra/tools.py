@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from ultra import external, guard
+from ultra import external, guard, native as _native
 from ultra.ports import ToolContext, ToolOutcome, tool
 
 TEXT_SUFFIXES = {
@@ -355,6 +355,7 @@ async def files_search(args: dict, ctx: ToolContext) -> ToolOutcome:
     # any depth rather than only in the workspace root. ``fnmatch`` reads
     # ``**/`` as a literal directory, so the depth-free form is tried too or
     # files in the workspace root would never match.
+    literal = _native.is_literal(args["pattern"])
     patterns = [glob]
     if glob and "/" not in glob and not glob.startswith("**"):
         patterns = [f"**/{glob}", glob]
@@ -372,16 +373,30 @@ async def files_search(args: dict, ctx: ToolContext) -> ToolOutcome:
         try:
             if item.stat().st_size > MAX_SEARCH_BYTES:
                 continue
-            lines = (await asyncio.to_thread(item.read_text, encoding="utf-8",
-                                              errors="ignore")).splitlines()
+            raw = await asyncio.to_thread(item.read_bytes)
         except OSError:
             continue
         scanned += 1
-        for number, line in enumerate(lines, 1):
-            if regex.search(line):
-                hits.append(f"{rel}:{number}: {line.strip()[:200]}")
-                if len(hits) >= limit:
-                    break
+        # A literal pattern asks the same question in both engines, so the native
+        # scan may answer it and report the line numbers itself; a real regex
+        # stays with ``re`` so the semantics never drift.
+        found = None
+        if literal:
+            found = await asyncio.to_thread(
+                _native.grep_matches, raw.decode("utf-8", "ignore"), args["pattern"]
+            )
+        if found is None:
+            found = [
+                (number, line)
+                for number, line in enumerate(
+                    raw.decode("utf-8", "ignore").splitlines(), 1
+                )
+                if regex.search(line)
+            ]
+        for number, line in found:
+            hits.append(f"{rel}:{number}: {line.strip()[:200]}")
+            if len(hits) >= limit:
+                break
         if len(hits) >= limit:
             break
     return ToolOutcome.success(

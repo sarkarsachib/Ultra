@@ -13,6 +13,14 @@ no_progress_steps = 10
 # Ultra adds nothing to the model's text: a blocked turn simply stops with status "blocked".
 guardrails = "balanced"
 
+# Route each task to a provider rung by its effort tier. Off by default: with a
+# single model there is no other rung to pick, so the routed tier only labels the
+# decision. Turn it on once other tiers are registered (provider/watchdog); the
+# router will then start the cheap rung on small work and the strong rung on hard
+# work, and still escalate on a failed verification. Decisions are recorded in
+# .ultra/tiers.json either way.
+tier_routing = false
+
 [decisions]
 # Which backend answers decisions.decide: laya (local), jev (hosted) or auto (local if installed).
 backend = "auto"

@@ -206,3 +206,7 @@ ultra.toml
 
 # ultra runtime state: event log, sessions, spools, cursors
 .ultra/
+
+# native core build output (rebuilt by scripts/build_native.sh)
+ultra/native/build/
+ultra/native/rust/target/

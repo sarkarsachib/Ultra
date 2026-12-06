@@ -337,6 +337,7 @@ TOOLSETS: dict[str, tuple[str, ...]] = {
     "toolbox": ("tool.search",),
     "llm": ("llm.complete",),
     "text": ("text.ops",),
+    "native": ("native.status", "native.bench"),
     "memory": ("memory.remember", "memory.recall"),
     "agents": ("agent.spawn",),
     "host": (

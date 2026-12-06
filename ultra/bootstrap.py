@@ -21,6 +21,7 @@ from ultra.tools_data import *  # noqa: F401,F403 - profiling, table query, char
 from ultra.tools_plan import *  # noqa: F401,F403 - planning, human hand-off, discovery
 from ultra.tools_mcp import *  # noqa: F401,F403 - MCP stdio client
 from ultra.tools_llm import *  # noqa: F401,F403 - nested model calls, text ops
+from ultra.tools_native import *  # noqa: F401,F403 - native backend status and benchmark
 from ultra.tools_system import *  # noqa: F401,F403 - host, services, headless, screen
 from ultra.tools_supervision import *  # noqa: F401,F403 - declared-intent process supervision
 from ultra.tools_hardware import *  # noqa: F401,F403 - serial, i2c, usb, block, spi, pwm
@@ -143,6 +144,10 @@ class Settings:
     approvals: str = "off"
     unattended: str = "deny"
     guardrails: str = "balanced"
+    #: Route each task to a provider rung by its effort tier (``ultra.tiers``).
+    #: Off by default: with one model there is no other rung to pick. When on,
+    #: ``_apply_routing`` filters the provider ladder to the routed family.
+    tier_routing: bool = False
     interactive: bool = False
     budget: Budget = field(default_factory=Budget)
     permissions: frozenset[str] = DEFAULT_PERMISSIONS
@@ -218,6 +223,7 @@ class Settings:
             approvals=str(known.get("approvals", data.get("approvals", "off"))),
             unattended=str(known.get("unattended", data.get("unattended", "deny"))),
             guardrails=str(known.get("guardrails", data.get("guardrails", "balanced"))),
+            tier_routing=bool(known.get("tier_routing", data.get("tier_routing", False))),
             interactive=bool(known.get("interactive", data.get("interactive", False))),
             budget=budget,
             allow_hosts=tuple(data.get("allow_hosts", ["*"])),
@@ -288,6 +294,7 @@ def build_agent(
         config={
             "ask_human": _human_asker() if settings.interactive else None,
             "guardrails": settings.guardrails,
+            "tier_routing": settings.tier_routing,
             "provider": {"name": "primary", "tier": "strong",
                          "model": model_name, "base_url": base_url},
         },
